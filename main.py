@@ -202,7 +202,8 @@ def get_api_key() -> str:
     api_key = os.environ.get('AI_API_KEY', '').strip()
     if not api_key:
         raise CliError('AI_API_KEY 환경변수가 설정되지 않았습니다.\n'
-                       '## 예) export AI_API_KEY="YOUR_KEY"')
+                       '## 예) export AI_API_KEY="YOUR_KEY"\n'
+                       '## 또는 실행 위치의 .env 파일에 AI_API_KEY="YOUR_KEY" 한 줄 추가')
     return api_key
 
 
@@ -212,10 +213,11 @@ def call_ai(prompt: str, args, api_key: str) -> str:
         'model': args.model,
         'temperature': args.temperature,
         'max_tokens': args.max_tokens,
-        'response_format': {'type': 'json_object'},
         'messages': [{'role': 'system', 'content': SYSTEM_PROMPT},
                      {'role': 'user', 'content': prompt}],
     }
+    if args.json_mode:  # 일부 OpenAI 호환 서비스는 미지원(400 unsupported_feature)
+        payload['response_format'] = {'type': 'json_object'}
     request = urllib.request.Request(
         url, data=json.dumps(payload).encode('utf-8'), method='POST',
         headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {api_key}'})
@@ -231,7 +233,19 @@ def call_ai(prompt: str, args, api_key: str) -> str:
             detail = json.loads(detail)['error']['message']
         except (ValueError, KeyError, TypeError):
             detail = detail[:300]
-        raise CliError(f'AI API 호출 실패 (HTTP {exc.code}, {hint.get(exc.code, "알 수 없는 오류")}): {detail}') from exc
+        message = f'AI API 호출 실패 (HTTP {exc.code}, {hint.get(exc.code, "알 수 없는 오류")}): {detail}'
+        if re.search(r'context|token', str(detail), re.I) and exc.code in (400, 413):
+            message += ('\n## 입력(diff)+출력(max_tokens)이 모델 컨텍스트 한도를 넘었을 수 있습니다.'
+                        ' --max-lines 또는 --max-tokens를 줄이세요.')
+        elif exc.code in (403, 404) and not re.search(r'/v\d+$', url.rsplit('/chat/completions', 1)[0]):
+            message += '\n## AI_API_BASE_URL 끝에 /v1이 필요할 수 있습니다. (예: https://api.openai.com/v1)'
+        elif exc.code == 400 and args.json_mode and 'support' in str(detail).lower():
+            message += '\n## 이 서비스는 JSON 모드를 지원하지 않을 수 있습니다. --json-mode 없이 실행하세요.'
+        elif exc.code == 400:
+            message += '\n## --dry-run으로 전송 내용을, --model로 모델명을 확인하세요.'
+        elif exc.code == 429 or exc.code >= 500:
+            message += '\n## 일시적인 오류일 수 있습니다. 잠시 후 다시 실행하세요. (자동 재시도 없음)'
+        raise CliError(message) from exc
     except urllib.error.URLError as exc:
         raise CliError(f'AI API 연결 실패 (네트워크 오류): {exc.reason}') from exc
     except TimeoutError as exc:
@@ -352,6 +366,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument('--max-lines', type=int, default=200, help='안전 모드 diff 최대 줄 수 (기본 200)')
         p.add_argument('--env-file', default=None,
                        help='환경변수 파일 경로 (기본: ./.env, 없으면 main.py 옆 .env)')
+        p.add_argument('--json-mode', action='store_true',
+                       help='response_format=json_object 사용 (OpenAI 등 지원 서비스에서 JSON 형식 강제)')
         p.add_argument('--dry-run', action='store_true', help='API 호출 없이 전송할 프롬프트만 출력')
     return parser
 
@@ -409,7 +425,7 @@ def run(args) -> int:
         log('WARN', warning)
     log('DONE', '커밋 메시지 생성 완료' if args.command == 'commit' else 'PR 초안 생성 완료')
     print(render(result, args.command), flush=True)
-    print('※ AI 초안입니다. 검토 후 적용하세요.', file=sys.stderr)
+    print('※ AI 초안입니다. 사실 여부와 편향(과장·누락·잘못된 type)을 검토한 뒤 적용하세요.', file=sys.stderr)
     return 0
 
 
