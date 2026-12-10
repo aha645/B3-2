@@ -3,10 +3,4 @@
 .env.*
 __pycache__/
 *.py[cod]
-.pytest_cache/
 .DS_Store
-.ollama/
-.build/
-models/
-vendor/llama.cpp/
-.runtime/
