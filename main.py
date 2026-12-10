@@ -152,6 +152,52 @@ def build_prompt(mode: str, changes: dict, branch: str, reason: str, requirement
 
 
 # ---------------------------------------------------------------- AI API 호출
+def load_env_file(path: Path) -> list[str]:
+    """KEY=VALUE 형식의 .env 파일을 읽는다. 이미 설정된 환경변수는 덮어쓰지 않는다."""
+    loaded = []
+    try:
+        lines = path.read_text(encoding='utf-8-sig').splitlines()
+    except OSError as exc:
+        raise CliError(f'.env 파일을 읽을 수 없습니다: {path} ({exc.strerror})') from exc
+    for number, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('export '):
+            line = line[len('export '):].lstrip()
+        key, sep, value = line.partition('=')
+        key, value = key.strip(), value.strip()
+        if not sep or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
+            log('WARN', f'{path.name}:{number} 형식 오류로 건너뜁니다 (KEY=VALUE 필요)')
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+            value = value[1:-1]
+        else:
+            value = re.split(r'\s+#', value, maxsplit=1)[0].strip()  # 따옴표 없는 값의 인라인 주석 제거
+        if key not in os.environ:
+            os.environ[key] = value
+            loaded.append(key)
+    return loaded
+
+
+def load_env(env_file: str | None) -> None:
+    """우선순위: 실제 환경변수 > --env-file > ./.env (실행 위치) > main.py 옆 .env"""
+    if env_file:
+        candidates = [Path(env_file).expanduser()]
+        if not candidates[0].is_file():
+            raise CliError(f'--env-file 경로에 파일이 없습니다: {env_file}')
+    else:
+        candidates = [Path.cwd() / '.env', Path(__file__).resolve().parent / '.env']
+    seen = set()
+    for path in candidates:
+        path = path.resolve()
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        keys = load_env_file(path)
+        log('INFO', f'.env 로드: {path} ({", ".join(keys) if keys else "새로 설정된 변수 없음"})')
+
+
 def get_api_key() -> str:
     api_key = os.environ.get('AI_API_KEY', '').strip()
     if not api_key:
@@ -289,8 +335,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest='command', required=True)
     for name, help_text in [('commit', '커밋 메시지 생성'), ('pr', 'PR 제목/본문 생성')]:
         p = sub.add_parser(name, help=help_text)
-        p.add_argument('--model', '-model', default=os.environ.get('AI_MODEL', DEFAULT_MODEL),
-                       help=f'모델 이름 (기본: AI_MODEL 환경변수 또는 {DEFAULT_MODEL})')
+        p.add_argument('--model', '-model', default=None,
+                       help=f'모델 이름 (기본: AI_MODEL 환경변수/.env 또는 {DEFAULT_MODEL})')
         p.add_argument('--temperature', '-temperature', type=float, default=0.3,
                        help='0~2, 낮을수록 일관적 (기본 0.3)')
         p.add_argument('--max-tokens', '-max-tokens', type=int, default=800,
@@ -304,6 +350,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help='안전 모드 끄기 (diff 원문 전송)')
         p.add_argument('--max-files', type=int, default=10, help='안전 모드 diff 최대 파일 수 (기본 10)')
         p.add_argument('--max-lines', type=int, default=200, help='안전 모드 diff 최대 줄 수 (기본 200)')
+        p.add_argument('--env-file', default=None,
+                       help='환경변수 파일 경로 (기본: ./.env, 없으면 main.py 옆 .env)')
         p.add_argument('--dry-run', action='store_true', help='API 호출 없이 전송할 프롬프트만 출력')
     return parser
 
@@ -316,7 +364,11 @@ def run(args) -> int:
     if args.max_files < 1 or args.max_lines < 1:
         raise CliError('--max-files, --max-lines는 1 이상이어야 합니다.')
 
+    load_env(args.env_file)
     ensure_repo_root()
+    if Path('.env').is_file() and subprocess.run(['git', 'check-ignore', '-q', '.env']).returncode != 0:
+        log('WARN', '.env가 .gitignore에 없습니다. API Key가 커밋되지 않도록 .gitignore에 .env를 추가하세요.')
+    args.model = args.model or os.environ.get('AI_MODEL') or DEFAULT_MODEL
     changes = collect_changes()
     if not changes['files']:
         log('INFO', '변경 사항이 없습니다. 커밋 메시지를 생성하지 않고 종료합니다.'
