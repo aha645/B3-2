@@ -327,6 +327,19 @@ def postprocess(data: dict, mode: str) -> tuple[dict, list[str]]:
     return result, warnings
 
 
+def render_raw(result: dict, mode: str) -> str:
+    """구분선 없이 그대로 쓸 수 있는 형태. 첫 줄 제목, 빈 줄, 본문 (git commit -F / gh pr create용)."""
+    bullets = '\n'.join
+    out = [result['title']]
+    if mode == 'commit':
+        if result['body']:
+            out += ['', bullets(f'- {x}' for x in result['body'])]
+    else:
+        for heading, key in PR_SECTIONS:
+            out += ['', f'## {heading}', bullets(f'- {x}' for x in result[key])]
+    return '\n'.join(out)
+
+
 def render(result: dict, mode: str) -> str:
     bullets = lambda items: '\n'.join(f'- {x}' for x in items)
     out = ['--- 변경 요약 ---', bullets(result['summary']), '']
@@ -368,6 +381,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help='환경변수 파일 경로 (기본: ./.env, 없으면 main.py 옆 .env)')
         p.add_argument('--json-mode', action='store_true',
                        help='response_format=json_object 사용 (OpenAI 등 지원 서비스에서 JSON 형식 강제)')
+        p.add_argument('--raw', action='store_true',
+                       help='구분선·요약 없이 제목+본문만 출력 (파일로 저장해 git commit -F, gh pr create에 사용)')
         p.add_argument('--dry-run', action='store_true', help='API 호출 없이 전송할 프롬프트만 출력')
     return parser
 
@@ -424,7 +439,7 @@ def run(args) -> int:
     for warning in warnings:
         log('WARN', warning)
     log('DONE', '커밋 메시지 생성 완료' if args.command == 'commit' else 'PR 초안 생성 완료')
-    print(render(result, args.command), flush=True)
+    print(render_raw(result, args.command) if args.raw else render(result, args.command), flush=True)
     print('※ AI 초안입니다. 사실 여부와 편향(과장·누락·잘못된 type)을 검토한 뒤 적용하세요.', file=sys.stderr)
     return 0
 
