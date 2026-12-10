@@ -42,6 +42,30 @@ Windows PowerShell:
 $env:AI_API_KEY = "YOUR_KEY"
 ```
 
+### .env 파일로 설정하기
+
+매번 `export` 하지 않도록 `.env` 파일에 적어둘 수 있습니다. 별도 패키지(python-dotenv) 없이 `main.py`가 직접 읽습니다.
+
+```bash
+# .env
+AI_API_KEY="YOUR_KEY"
+AI_API_BASE_URL=https://api.openai.com/v1   # 선택
+AI_MODEL=gpt-4o-mini                        # 선택
+```
+
+- 읽는 위치(앞에서 먼저 찾은 값 사용): `--env-file 경로` → 실행 위치의 `./.env` → `main.py`가 있는 폴더의 `.env`
+- 우선순위: **실제 환경변수 > .env** (이미 설정된 환경변수는 덮어쓰지 않음). 모델은 `-model` 옵션이 가장 우선합니다.
+- 형식: `KEY=VALUE`, `export KEY=VALUE`, 작은/큰따옴표, `#` 주석 지원. 잘못된 줄은 경고 후 건너뜁니다.
+- 로그에는 읽은 **변수 이름만** 표시하고 값은 출력하지 않습니다.
+
+```bash
+python main.py commit                        # ./.env 자동 로드
+python main.py pr --env-file ~/.config/ai-gitgen.env
+```
+
+> ⚠️ `.env`는 절대 커밋하지 마세요. 실행 위치의 `.env`가 `.gitignore`에 없으면 경고를 출력합니다.
+> 여러 저장소에서 쓸 때는 `main.py` 옆이나 홈 디렉토리에 두고 `--env-file`로 지정하는 것이 안전합니다.
+
 OpenAI 외의 OpenAI 호환 서비스도 주소와 모델만 바꾸면 사용할 수 있습니다.
 
 ```bash
@@ -86,6 +110,7 @@ python /path/to/B3-2/main.py pr
 | `--safe-mode`, `-safe-mode` / `--no-safe-mode` | ON | 민감정보 마스킹 + diff 전송 제한 |
 | `--max-files` | `10` | 안전 모드에서 전송할 최대 파일 수 |
 | `--max-lines` | `200` | 안전 모드에서 전송할 최대 diff 줄 수 |
+| `--env-file` | `./.env` → `main.py` 옆 `.env` | 환경변수 파일 경로 |
 | `--dry-run` | - | API를 호출하지 않고 전송될 프롬프트만 출력 |
 
 ### 사용 예시
@@ -176,7 +201,7 @@ $ python main.py commit          # 네트워크 단절
 ## 5. 동작 흐름
 
 ```text
-git rev-parse (루트 확인) → git status / git diff --cached / git diff 수집
+.env 로드 (기존 환경변수 우선) → git rev-parse (루트 확인) → git status / git diff --cached / git diff 수집
   → 변경 없으면 종료
   → 안전 모드: diff 제한(파일/줄) → 정규식 마스킹
   → 프롬프트 구성(시스템 규칙 + JSON 응답 양식 + 파일 목록 + 변경 이유 + diff)
