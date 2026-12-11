@@ -863,3 +863,65 @@ v2에서 제목 누락은 해결되었지만, **커밋 본문 존댓말은 규�
 - **프롬프트 규칙은 강제가 아닙니다.** 길이·섹션처럼 코드로 검증하는 규칙(4장)과 달리, 문체·표기 같은 컨벤션은 모델이 따르지 않을 수 있습니다(위 존댓말 사례). 꼭 지켜야 하는 규칙은 후처리 코드로 검증해야 합니다.
 - **How to Test의 여러 줄 명령이 깨집니다.** 후처리가 불릿 안의 줄바꿈을 공백으로 합치기 때문입니다. 컨벤션에 "명령은 한 줄로 쓴다"를 추가하거나, 후처리에서 코드 블록을 보존하도록 개선이 필요합니다.
 - 결과는 실행마다 달라질 수 있습니다(temperature 0.3). 위 비교는 각 1회 실행 결과입니다.
+
+## 12. 선택 과제: 실제 PR 완성 (AI 초안 → 최종 PR)
+
+- **PR**: [#7 feat: 팀 컨벤션 적용 옵션과 문서 추가](https://github.com/aha645/B3-2/pull/7) (11장 컨벤션 기능을 추가한 변경)
+- **대상 저장소**: 이전 미션 저장소 대신 이 저장소에서 진행했습니다.
+- **생성 명령**: 커밋 1회 + PR 1회. diff가 272줄이라 기본 200줄 제한에서는 `main.py`가 빠지므로 `-max-lines 300`을 사용했습니다.
+
+```bash
+git switch -c feature/convention-option
+git add main.py README.md convention.md
+python main.py commit --convention convention.md -max-lines 300 --raw > commit_msg.txt
+python main.py pr --convention convention.md -max-lines 300 --raw > pr.md
+# 검토·수정 후
+git commit -F commit_msg.txt
+gh pr create --title "$(head -n 1 pr.md)" --body-file pr_body.md
+```
+
+### 12.1 AI 초안 (생성된 그대로)
+
+커밋 메시지 (입력 6168 / 출력 203 토큰):
+
+```text
+feat: 팀 컨벤션 파일 적용 옵션 추가
+
+- `main.py`: `load_convention`과 `build_system_prompt`를 추가하고 `--convention` 옵션을 통해 커밋/PR 스타일 규칙을 시스템 프롬프트에 반영하도록 수정했습니다.
+- `README.md`: `--convention` 사용 예시와 선택 과제인 커밋/PR 컨벤션 커스터마이징 문서를 추가했습니다.
+- `convention.md`: 커밋 메시지와 PR 본문에 대한 팀 컨벤션 규칙을 새 파일로 정리했습니다.
+```
+
+PR 초안 (입력 6193 / 출력 457 토큰):
+
+```text
+feat: 팀 컨벤션 적용 옵션과 문서 추가
+
+## Why
+- 기존에는 커밋/PR 스타일 규칙을 고정된 시스템 프롬프트에만 의존해서, 팀별 컨벤션을 반영하기 어려웠습니다.
+- 문서와 코드가 함께 바뀌는 경우에도 팀 규칙에 맞는 제목과 본문 형식을 유도할 수 있는 설정이 필요했습니다.
+
+## What
+- `main.py`: `--convention`/`-convention` 옵션을 추가하고, 파일 내용을 읽어 시스템 프롬프트의 팀 컨벤션 섹션에 붙이도록 했습니다.
+- `main.py`: `--convention` 파일이 없거나 비어 있으면 `CliError`로 종료하고, `--dry-run`에서 실제 적용된 시스템 프롬프트를 출력하도록 했습니다.
+- `README.md`: `--convention` 옵션 설명과 사용 예시를 추가하고, 선택 과제 11장을 통해 커밋/PR 컨벤션 커스터마이징 내용을 문서화했습니다.
+- `convention.md`: 커밋/PR 제목, 본문, `How to Test` 작성 규칙을 정리한 팀 컨벤션 예시를 추가했습니다.
+
+## How to Test
+- `python main.py pr --dry-run --convention convention.md`를 실행해 시스템 프롬프트에 팀 컨벤션이 포함되는지 확인합니다.
+- `python main.py commit --dry-run --convention convention.md`를 실행해 커밋 모드에서도 동일하게 컨벤션이 반영되는지 확인합니다.
+- `python main.py pr --dry-run --convention missing.md`를 실행해 읽을 수 없는 컨벤션 파일에 대해 오류가 발생하는지 확인합니다.
+```
+
+### 12.2 AI 초안 → 최종본 변경점 요약
+
+최종본은 [커밋 `f74d7c7`](https://github.com/aha645/B3-2/commit/f74d7c7)과 [PR #7 본문](https://github.com/aha645/B3-2/pull/7)입니다.
+
+1. **커밋·PR 제목은 그대로 사용했습니다.** 명사형, 핵심 변경 포함, type `feat` 모두 컨벤션과 실제 변경에 맞았습니다.
+2. **커밋 본문의 존댓말("~했습니다")을 명사형으로 고쳤습니다.** 컨벤션에 "커밋에는 존댓말 금지"를 명시했지만 지켜지지 않았습니다(11.6 한계와 같은 현상).
+3. **커밋 본문의 README 불릿을 구체화했습니다.** "선택 과제인 … 문서를 추가"만으로는 무엇이 들어갔는지 알 수 없어 11장의 구성(분석, 전/후 비교, 다듬기, 한계)을 적었습니다.
+4. **PR Why 2번째 불릿을 실제 계기로 바꿨습니다.** "문서와 코드가 함께 바뀌는 경우에도…"는 일반론이었습니다. 실제 계기는 5-1절에서 AI가 코드 변경을 `docs`로 판단한 사례와 미션 선택 과제였는데, 둘 다 diff에 없는 배경이라 AI가 알 수 없었습니다.
+5. **PR What의 `main.py` 불릿 2개는 그대로 사용했습니다.** diff와 정확히 일치했습니다.
+6. **PR What의 `README.md`·`convention.md` 불릿을 구체화했습니다.** 리뷰어가 무엇을 확인할지 알 수 있도록 분석 대상(커밋 16개, PR #1~#6)과 11장 내용을 적었습니다.
+7. **How to Test를 보완했습니다.** 빈 파일 오류, `--convention` 없을 때 기존 동작 유지, 실제 API 비교 단계를 추가했습니다. AI 초안은 `--dry-run` 확인과 파일 없음 오류까지만 다뤘습니다.
+8. **정리**: AI 초안은 diff로 확인할 수 있는 "무엇을 바꿨는가"는 정확했지만, diff 밖의 "왜"와 컨벤션의 문체 규칙은 사람이 채우고 고쳐야 했습니다.
