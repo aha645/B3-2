@@ -1,0 +1,44 @@
+{
+    // 실행/디버그 시 main.py에 전달할 명령어 인자를 입력받는 구성
+    // main.py는 Git 저장소 루트에서 실행해야 하므로 cwd를 워크스페이스 루트로 고정한다.
+    "version": "0.2.0",
+    "configurations": [
+        {
+            // 실행할 때마다 인자 전체를 직접 입력 (예: commit --dry-run --reason "버그 수정")
+            "name": "main.py: 인자 직접 입력",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/main.py",
+            "cwd": "${workspaceFolder}",
+            "args": "${command:pickArgs}",
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            // commit / pr 을 목록에서 고르고, 나머지 옵션은 입력 (비워두면 옵션 없음)
+            "name": "main.py: 명령 선택 + 옵션 입력",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/main.py",
+            "cwd": "${workspaceFolder}",
+            "args": "${input:command} ${input:options}",
+            "console": "integratedTerminal",
+            "justMyCode": true
+        }
+    ],
+    "inputs": [
+        {
+            "id": "command",
+            "type": "pickString",
+            "description": "실행할 명령을 선택하세요",
+            "options": ["commit", "pr"],
+            "default": "commit"
+        },
+        {
+            "id": "options",
+            "type": "promptString",
+            "description": "추가 옵션 (예: --dry-run, --raw, --temperature 0.2, --reason \"버그 수정\")",
+            "default": "--dry-run"
+        }
+    ]
+}
