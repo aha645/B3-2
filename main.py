@@ -20,6 +20,8 @@ from pathlib import Path
 DEFAULT_BASE_URL = 'https://api.openai.com/v1'
 DEFAULT_MODEL = 'gpt-4o-mini'
 COMMIT_TITLE_RECOMMENDED, COMMIT_TITLE_MAX, PR_TITLE_MAX = 50, 72, 80
+API_TIMEOUT = 60               # AI API 응답 대기 초
+MAX_FILES, MAX_LINES = 10, 200 # 안전 모드 기본값: 전송할 diff 최대 파일 수 / 줄 수 (--max-files, --max-lines로 조정)
 PR_SECTIONS = [('Why', 'why'), ('What', 'what'), ('How to Test', 'how_to_test')]
 LINE = '-' * 40
 
@@ -89,15 +91,65 @@ def ensure_repo_root() -> None:
         raise CliError(f'프로젝트 루트 디렉토리에서 실행하세요: cd {top}')
 
 
+def stage_label(xy: str) -> str:
+    """porcelain 상태 코드 XY(X=스테이징 영역, Y=작업 디렉터리)로 스테이징 여부를 설명한다."""
+    x, y = xy[0], xy[1]
+    if xy == '??':
+        return '추적 안 됨'
+    if 'U' in xy or xy in ('AA', 'DD'):
+        return '병합 충돌'
+    if x != ' ' and y == ' ':
+        return '스테이징됨'
+    if x == ' ' and y != ' ':
+        return '스테이징 안 됨'
+    return '일부 스테이징'  # 예: MM, AM — 스테이징 후 작업 디렉터리에서 다시 수정됨
+
+
 def collect_changes() -> dict:
+    """변경 파일 목록과 diff를 수집한다. commit, pr 공통.
+
+    1) 스테이징된 변경이 있으면 그것만 사용한다 (basis='staged', git diff --cached).
+       커밋·PR에는 스테이징 후 커밋된 내용만 들어가므로, 나머지(␣M, ␣D, ??)는 excluded로 분리한다.
+       MM/AM은 스테이징된 부분만 남는다.
+    2) 스테이징된 변경이 없으면 작업 트리 변경으로 대체한다 (basis='unstaged', git diff).
+       ??(새 파일)는 이름만 목록에 남고 내용은 diff에 없다.
+    """
     status = git('status', '--porcelain', '--untracked-files=all')
-    files = []
+    # porcelain 한 줄 형식: "XY␣경로" (␣ = 공백 1칸)
+    #   X = 스테이징 영역(index) 상태, Y = 작업 디렉터리 상태, 변화 없으면 공백
+    #   → line[:2] = 상태 코드, line[3:] = 경로 (3번째 글자는 구분 공백)
+    #
+    #   상태(XY)  출력 예시          비어 있는 위치   의미
+    #   ??        ??␣file.txt        없음             추적되지 않는 새 파일 (Untracked)
+    #   M␣        M␣␣file.txt        뒤(Y)            수정되었으며 스테이징됨 (Staged)
+    #   ␣M        ␣M␣file.txt        앞(X)            수정되었으나 스테이징되지 않음 (Modified)
+    #   MM        MM␣file.txt        없음             스테이징 후 작업 디렉터리에서 다시 수정됨
+    #   A␣        A␣␣file.txt        뒤(Y)            새로 추가되어 스테이징됨 (Added)
+    #   D␣        D␣␣file.txt        뒤(Y)            삭제되었으며 스테이징됨 (Deleted)
+    #   ␣D        ␣D␣file.txt        앞(X)            작업 디렉터리에서 삭제, 스테이징 안 됨
+    #   R␣        R␣␣old -> new      뒤(Y)            이름 변경되어 스테이징됨 (Renamed, 경로에 "old -> new" 포함)
+    #   UU        UU␣file.txt        없음             병합 충돌 (Unmerged)
+    #
+    # 공백을 지우면 "M␣"(staged)와 "␣M"(unstaged)가 같아지므로, 공백은 '.'으로 바꿔 두 글자를 유지한다.
+    #   예) "M␣" → "M.", "␣M" → ".M"  (git status --porcelain=v2와 같은 표기)
+    staged, unstaged = [], []
     for line in status.splitlines():
         if line.strip():
-            files.append({'status': line[:2].strip() or '?', 'path': line[3:]})
-    staged = git('diff', '--cached', '--no-color', '--no-ext-diff')
-    unstaged = git('diff', '--no-color', '--no-ext-diff')
-    return {'files': files, 'diff': (staged + unstaged).strip()}
+            xy = line[:2]
+            entry = {'status': xy.replace(' ', '.'), 'stage': stage_label(xy), 'path': line[3:]}
+            # 스테이징 영역(X)에 변화가 있으면 staged, 없으면(␣M, ␣D, ??) unstaged
+            (unstaged if xy[0] in ' ?' else staged).append(entry)
+    if staged:
+        diff = git('diff', '--cached', '--no-color', '--no-ext-diff')  # 스테이징된 변경
+        return {'basis': 'staged', 'files': staged, 'excluded': unstaged, 'diff': diff.strip()}
+    diff = git('diff', '--no-color', '--no-ext-diff')  # 스테이징 안 된 작업 트리 변경
+    return {'basis': 'unstaged', 'files': unstaged, 'excluded': [], 'diff': diff.strip()}
+
+
+def show_files(files: list[dict]) -> None:
+    """수집한 파일의 상태 코드(XY)와 스테이징 여부를 로그 아래에 들여 써서 보여준다."""
+    for f in files:
+        print(f'         [{f["status"]}] {f["path"]} ({f["stage"]})', file=sys.stderr, flush=True)
 
 
 def current_branch() -> str:
@@ -137,11 +189,13 @@ def limit_diff(diff: str, max_files: int, max_lines: int) -> tuple[str, int, int
 
 # ---------------------------------------------------------------- 프롬프트
 def build_prompt(mode: str, changes: dict, branch: str, reason: str, requirements: str) -> str:
-    files = '\n'.join(f'- [{f["status"]}] {f["path"]}' for f in changes['files'])
+    files = '\n'.join(f'- [{f["status"]}] {f["path"]} ({f["stage"]})' for f in changes['files'])
+    basis = ('diff는 스테이징된 변경만 포함' if changes['basis'] == 'staged'
+             else 'diff는 스테이징 안 된 작업 트리 변경(git diff). ??는 새 파일로 내용 미포함')
     parts = [
         COMMIT_FORMAT if mode == 'commit' else PR_FORMAT,
         f'\n## 현재 브랜치\n{branch}',
-        f'\n## 변경 파일 목록 (git status, ??는 새 파일로 내용 미포함)\n{files}',
+        f'\n## 변경 파일 목록 (git status)\n상태 XY: X=스테이징 영역, Y=작업 디렉터리, .=변화 없음. {basis}\n{files}',
     ]
     if reason:
         parts.append(f'\n## 변경 이유 (사용자 제공)\n{reason}')
@@ -180,20 +234,10 @@ def load_env_file(path: Path) -> list[str]:
     return loaded
 
 
-def load_env(env_file: str | None) -> None:
-    """우선순위: 실제 환경변수 > --env-file > ./.env (실행 위치) > main.py 옆 .env"""
-    if env_file:
-        candidates = [Path(env_file).expanduser()]
-        if not candidates[0].is_file():
-            raise CliError(f'--env-file 경로에 파일이 없습니다: {env_file}')
-    else:
-        candidates = [Path.cwd() / '.env', Path(__file__).resolve().parent / '.env']
-    seen = set()
-    for path in candidates:
-        path = path.resolve()
-        if path in seen or not path.is_file():
-            continue
-        seen.add(path)
+def load_env() -> None:
+    """실행 위치(현재 폴더)의 .env만 읽는다. 이미 설정된 환경변수가 우선한다."""
+    path = Path.cwd() / '.env'
+    if path.is_file():
         keys = load_env_file(path)
         log('INFO', f'.env 로드: {path} ({", ".join(keys) if keys else "새로 설정된 변수 없음"})')
 
@@ -216,13 +260,11 @@ def call_ai(prompt: str, args, api_key: str) -> str:
         'messages': [{'role': 'system', 'content': SYSTEM_PROMPT},
                      {'role': 'user', 'content': prompt}],
     }
-    if args.json_mode:  # 일부 OpenAI 호환 서비스는 미지원(400 unsupported_feature)
-        payload['response_format'] = {'type': 'json_object'}
     request = urllib.request.Request(
         url, data=json.dumps(payload).encode('utf-8'), method='POST',
         headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {api_key}'})
     try:
-        with urllib.request.urlopen(request, timeout=args.timeout) as response:
+        with urllib.request.urlopen(request, timeout=API_TIMEOUT) as response:
             data = json.loads(response.read().decode('utf-8'))
     except urllib.error.HTTPError as exc:
         hint = {400: '잘못된 요청(모델명/파라미터 확인)', 401: '인증 실패(API Key 확인)',
@@ -236,11 +278,9 @@ def call_ai(prompt: str, args, api_key: str) -> str:
         message = f'AI API 호출 실패 (HTTP {exc.code}, {hint.get(exc.code, "알 수 없는 오류")}): {detail}'
         if re.search(r'context|token', str(detail), re.I) and exc.code in (400, 413):
             message += ('\n## 입력(diff)+출력(max_tokens)이 모델 컨텍스트 한도를 넘었을 수 있습니다.'
-                        ' --max-lines 또는 --max-tokens를 줄이세요.')
+                        ' --max-tokens를 줄이거나 변경을 작은 커밋으로 나누세요.')
         elif exc.code in (403, 404) and not re.search(r'/v\d+$', url.rsplit('/chat/completions', 1)[0]):
             message += '\n## AI_API_BASE_URL 끝에 /v1이 필요할 수 있습니다. (예: https://api.openai.com/v1)'
-        elif exc.code == 400 and args.json_mode and 'support' in str(detail).lower():
-            message += '\n## 이 서비스는 JSON 모드를 지원하지 않을 수 있습니다. --json-mode 없이 실행하세요.'
         elif exc.code == 400:
             message += '\n## --dry-run으로 전송 내용을, --model로 모델명을 확인하세요.'
         elif exc.code == 429 or exc.code >= 500:
@@ -249,7 +289,7 @@ def call_ai(prompt: str, args, api_key: str) -> str:
     except urllib.error.URLError as exc:
         raise CliError(f'AI API 연결 실패 (네트워크 오류): {exc.reason}') from exc
     except TimeoutError as exc:
-        raise CliError(f'AI API 응답 시간 초과 ({args.timeout}초)') from exc
+        raise CliError(f'AI API 응답 시간 초과 ({API_TIMEOUT}초)') from exc
     except ValueError as exc:
         raise CliError('AI API 응답이 올바른 JSON이 아닙니다.') from exc
     try:
@@ -368,19 +408,16 @@ def build_parser() -> argparse.ArgumentParser:
                        help='0~2, 낮을수록 일관적 (기본 0.3)')
         p.add_argument('--max-tokens', '-max-tokens', type=int, default=800,
                        help='응답 최대 토큰 (기본 800)')
-        p.add_argument('--timeout', type=int, default=60, help='API 응답 대기 초 (기본 60)')
         p.add_argument('--reason', default='', help='변경 이유 (프롬프트 컨텍스트로 전달)')
         p.add_argument('--requirements', default='', help='추가 요구사항 (예: "영어로 작성")')
         p.add_argument('--safe-mode', '-safe-mode', dest='safe_mode', action='store_true', default=True,
-                       help='민감정보 마스킹 + diff 전송 제한 (기본 ON)')
-        p.add_argument('--no-safe-mode', dest='safe_mode', action='store_false',
-                       help='안전 모드 끄기 (diff 원문 전송)')
-        p.add_argument('--max-files', type=int, default=10, help='안전 모드 diff 최대 파일 수 (기본 10)')
-        p.add_argument('--max-lines', type=int, default=200, help='안전 모드 diff 최대 줄 수 (기본 200)')
-        p.add_argument('--env-file', default=None,
-                       help='환경변수 파일 경로 (기본: ./.env, 없으면 main.py 옆 .env)')
-        p.add_argument('--json-mode', action='store_true',
-                       help='response_format=json_object 사용 (OpenAI 등 지원 서비스에서 JSON 형식 강제)')
+                       help=f'민감정보 마스킹 + diff 전송 제한 (기본 ON, 최대 {MAX_FILES}파일/{MAX_LINES}줄)')
+        p.add_argument('--no-safe-mode', '-no-safe-mode', dest='safe_mode', action='store_false',
+                       help='안전 모드 끄기 (마스킹·전송 제한 없이 diff 원문 전송)')
+        p.add_argument('--max-files', '-max-files', type=int, default=MAX_FILES,
+                       help=f'안전 모드에서 전송할 diff 최대 파일 수 (기본 {MAX_FILES})')
+        p.add_argument('--max-lines', '-max-lines', type=int, default=MAX_LINES,
+                       help=f'안전 모드에서 전송할 diff 최대 줄 수 (기본 {MAX_LINES})')
         p.add_argument('--raw', action='store_true',
                        help='구분선·요약 없이 제목+본문만 출력 (파일로 저장해 git commit -F, gh pr create에 사용)')
         p.add_argument('--dry-run', action='store_true', help='API 호출 없이 전송할 프롬프트만 출력')
@@ -395,7 +432,7 @@ def run(args) -> int:
     if args.max_files < 1 or args.max_lines < 1:
         raise CliError('--max-files, --max-lines는 1 이상이어야 합니다.')
 
-    load_env(args.env_file)
+    load_env()
     ensure_repo_root()
     if Path('.env').is_file() and subprocess.run(['git', 'check-ignore', '-q', '.env']).returncode != 0:
         log('WARN', '.env가 .gitignore에 없습니다. API Key가 커밋되지 않도록 .gitignore에 .env를 추가하세요.')
@@ -405,14 +442,22 @@ def run(args) -> int:
         log('INFO', '변경 사항이 없습니다. 커밋 메시지를 생성하지 않고 종료합니다.'
             if args.command == 'commit' else '변경 사항이 없습니다. PR 초안을 생성하지 않고 종료합니다.')
         return 0
-    log('INFO', f'Git status 수집 완료: {len(changes["files"])}개 파일 변경 감지')
+    if changes['excluded']:  # 스테이징된 변경이 있을 때: git add 하지 않은 파일은 커밋·PR에 안 들어감
+        log('WARN', f'스테이징되지 않아 분석에서 제외: {len(changes["excluded"])}개 파일')
+        show_files(changes['excluded'])
+    if changes['basis'] == 'staged':
+        log('INFO', f'Git status 수집 완료: {len(changes["files"])}개 파일 변경 감지 (스테이징된 변경)')
+    else:
+        log('WARN', '스테이징된 변경이 없어 작업 트리 변경(git diff)을 분석합니다. 커밋 전에 git add가 필요합니다.')
+        log('INFO', f'Git status 수집 완료: {len(changes["files"])}개 파일 변경 감지 (스테이징 안 된 변경)')
+    show_files(changes['files'])  # 실제 수집한 상태 코드(XY)와 스테이징 여부
     log('INFO', f'Git diff 수집 완료: {len(changes["diff"].splitlines())}줄')
     branch = current_branch()
     if args.command == 'pr':
         log('INFO', f'현재 브랜치: {branch}')
 
     reason, requirements = args.reason, args.requirements
-    if args.safe_mode:
+    if args.safe_mode:  # diff 전송량 제한 + 민감정보 마스킹
         changes['diff'], skipped_files, skipped_lines = limit_diff(changes['diff'], args.max_files, args.max_lines)
         changes['diff'], hits = mask_secrets(changes['diff'])
         reason, h1 = mask_secrets(reason)
@@ -421,7 +466,7 @@ def run(args) -> int:
         log('INFO', f'안전 모드 ON: 마스킹 {masked}건{" " + str(hits) if hits else ""}, '
             f'제한 {args.max_files}파일/{args.max_lines}줄 (제외: {skipped_files}파일, {skipped_lines}줄)')
     else:
-        log('WARN', '안전 모드 OFF: diff 원문이 외부 AI API로 전송됩니다.')
+        log('WARN', '안전 모드 OFF: 마스킹·전송 제한 없이 diff 원문이 외부 AI API로 전송됩니다.')
 
     prompt = build_prompt(args.command, changes, branch, reason, requirements)
     if args.dry_run:
