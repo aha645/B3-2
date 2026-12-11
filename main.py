@@ -251,13 +251,33 @@ def get_api_key() -> str:
     return api_key
 
 
-def call_ai(prompt: str, args, api_key: str) -> str:
+def load_convention(path: str) -> str:
+    """팀 컨벤션 파일(텍스트/마크다운)을 읽는다. 내용은 그대로 시스템 프롬프트에 붙는다."""
+    try:
+        text = Path(path).expanduser().read_text(encoding='utf-8-sig').strip()
+    except OSError as exc:
+        raise CliError(f'--convention 파일을 읽을 수 없습니다: {path} ({exc.strerror})') from exc
+    if not text:
+        raise CliError(f'--convention 파일이 비어 있습니다: {path}')
+    return text
+
+
+def build_system_prompt(convention: str) -> str:
+    """기본 규칙 + (있으면) 팀 컨벤션. 컨벤션은 사용자가 정한 설정이므로 diff(데이터)가 아닌 시스템 지시로 둔다."""
+    if not convention:
+        return SYSTEM_PROMPT
+    return (SYSTEM_PROMPT + '\n\n## 팀 컨벤션\n'
+            '아래 컨벤션이 위 규칙과 다르면 컨벤션을 우선한다. '
+            '단, JSON 응답 형식과 제목 길이 제한(커밋 72자, PR 80자)은 그대로 지킨다.\n\n' + convention)
+
+
+def call_ai(system: str, prompt: str, args, api_key: str) -> str:
     url = os.environ.get('AI_API_BASE_URL', DEFAULT_BASE_URL).rstrip('/') + '/chat/completions'
     payload = {
         'model': args.model,
         'temperature': args.temperature,
         'max_tokens': args.max_tokens,
-        'messages': [{'role': 'system', 'content': SYSTEM_PROMPT},
+        'messages': [{'role': 'system', 'content': system},
                      {'role': 'user', 'content': prompt}],
     }
     request = urllib.request.Request(
@@ -410,6 +430,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help='응답 최대 토큰 (기본 800)')
         p.add_argument('--reason', default='', help='변경 이유 (프롬프트 컨텍스트로 전달)')
         p.add_argument('--requirements', default='', help='추가 요구사항 (예: "영어로 작성")')
+        p.add_argument('--convention', '-convention', default=None, metavar='FILE',
+                       help='팀 컨벤션 파일 경로. 내용을 시스템 프롬프트에 붙여 커밋/PR 스타일에 반영 (예: convention.md)')
         p.add_argument('--safe-mode', '-safe-mode', dest='safe_mode', action='store_true', default=True,
                        help=f'민감정보 마스킹 + diff 전송 제한 (기본 ON, 최대 {MAX_FILES}파일/{MAX_LINES}줄)')
         p.add_argument('--no-safe-mode', '-no-safe-mode', dest='safe_mode', action='store_false',
@@ -468,16 +490,20 @@ def run(args) -> int:
     else:
         log('WARN', '안전 모드 OFF: 마스킹·전송 제한 없이 diff 원문이 외부 AI API로 전송됩니다.')
 
+    convention = load_convention(args.convention) if args.convention else ''
+    if convention:
+        log('INFO', f'팀 컨벤션 적용: {args.convention} ({len(convention.splitlines())}줄)')
+    system = build_system_prompt(convention)
     prompt = build_prompt(args.command, changes, branch, reason, requirements)
     if args.dry_run:
-        print('--- System Prompt ---\n' + SYSTEM_PROMPT + '\n\n--- User Prompt ---\n' + prompt)
+        print('--- System Prompt ---\n' + system + '\n\n--- User Prompt ---\n' + prompt)
         log('INFO', 'dry-run: AI API를 호출하지 않았습니다. (호출 횟수: 0)')
         return 0
 
     api_key = get_api_key()
     log('INFO', f'AI API 요청 중... (model={args.model}, temperature={args.temperature}, max_tokens={args.max_tokens})')
     try:
-        text = call_ai(prompt, args, api_key)
+        text = call_ai(system, prompt, args, api_key)
     finally:
         log('INFO', 'AI API 호출 횟수: 1')
     result, warnings = postprocess(parse_json(text), args.command)
